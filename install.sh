@@ -66,7 +66,7 @@ check_root() {
 
 # This installer is Linux-only: it depends on systemd for service
 # management, iptables/UFW/firewalld for the port hole-punch, and
-# /etc/sysctl.conf for TFO. Anything else is out of scope — call out
+# /etc/sysctl.d for TFO. Anything else is out of scope — call out
 # the alternatives early instead of failing halfway through.
 check_linux() {
     if [ "$(uname -s)" != "Linux" ]; then
@@ -245,9 +245,11 @@ generate_node_name() {
 # setsockopt(SOL_TCP, TCP_FASTOPEN) on its listener in both v5.0.1 and
 # v6.0.0b3) opens the socket with TFO; this sysctl is the kernel gate that
 # makes the server bit actually engage. If the running kernel already reports
-# 3 we DON'T touch the user's system. We only edit /etc/sysctl.conf when the
-# kernel is missing one of the bits, and even then we keep the edit minimal
-# (sed-or-append).
+# 3 we DON'T touch the user's system. Otherwise we persist it as a drop-in in
+# /etc/sysctl.d: systemd-sysctl does not read /etc/sysctl.conf, and Debian 13+
+# no longer ships the 99-sysctl.conf symlink that pulled it in. An existing
+# entry in /etc/sysctl.conf is updated too, since `sysctl --system` reads that
+# file last.
 enable_tfo_sysctl() {
     local current
     current=$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo "")
@@ -259,23 +261,24 @@ enable_tfo_sysctl() {
 
     print_warning "Kernel net.ipv4.tcp_fastopen=${current:-unknown} (TFO needs 3)"
     local confirm
-    confirm=$(prompt_yesno "Set it to 3 (will write to /etc/sysctl.conf and apply via sysctl -p)" "y")
+    confirm=$(prompt_yesno "Set it to 3 (will write to /etc/sysctl.d/99-tcp-fastopen.conf and apply it)" "y")
     if [ "$confirm" != "y" ]; then
         print_warning "Skipping; the server will still set the socket option, but TFO won't actually take effect"
         return 0
     fi
 
     local sysctl_conf="/etc/sysctl.conf"
+    local sysctl_dropin="/etc/sysctl.d/99-tcp-fastopen.conf"
     local setting="net.ipv4.tcp_fastopen = 3"
-    if [ -f "$sysctl_conf" ] && grep -qE '^[[:space:]]*net\.ipv4\.tcp_fastopen' "$sysctl_conf"; then
-        sed -i "s|^[[:space:]]*net\.ipv4\.tcp_fastopen.*|$setting|" "$sysctl_conf"
+    mkdir -p /etc/sysctl.d
+    echo "$setting" > "$sysctl_dropin"
+    print_success "Wrote $sysctl_dropin"
+    if [ -f "$sysctl_conf" ] && grep -qE '^[[:space:]]*net\.ipv4\.tcp_fastopen[[:space:]]*=' "$sysctl_conf"; then
+        sed -i -E "s|^[[:space:]]*net\.ipv4\.tcp_fastopen[[:space:]]*=.*|$setting|" "$sysctl_conf"
         print_success "Updated existing entry in $sysctl_conf"
-    else
-        echo "$setting" >> "$sysctl_conf"
-        print_success "Appended to $sysctl_conf"
     fi
 
-    if sysctl -p >/dev/null 2>&1; then
+    if sysctl -p "$sysctl_dropin" >/dev/null 2>&1; then
         local after
         after=$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo "?")
         if [ "$after" = "3" ]; then
